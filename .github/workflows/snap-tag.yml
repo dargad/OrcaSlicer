@@ -4,8 +4,8 @@ name: Snap (tag)
 # workflow artifact. Nothing is pushed and nothing is published to the store.
 #
 # The packaging commits from the branch the workflow is started from (normally
-# snap) are replayed on top of the tag, the same way snap.yml builds beta. The
-# tag does not have to be on main: tags on release/* branches work as well.
+# snap) are replayed on top of the tag, the same way snap.yml builds releases.
+# The tag does not have to be on main: tags on release/* branches work as well.
 #
 # Run it from the Actions tab or with:
 #   gh workflow run snap-tag.yml --ref snap -f tag=v2.3.1

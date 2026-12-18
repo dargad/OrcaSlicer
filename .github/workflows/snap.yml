@@ -3,10 +3,12 @@ name: Snap
 # Keeps the fork in sync with upstream and publishes the snap:
 #  * main is fast-forwarded to upstream/main
 #  * snap (the packaging commits) is rebased on top of it
-#  * the rebased snap branch is built and released to edge
-#  * the newest upstream release tag (v*) is built once with the packaging
-#    commits on top and released to beta; the snap-<tag> branch pushed for it
-#    marks the tag as done
+#  * the daily run builds upstream HEAD with the packaging commits for edge
+#  * the newest public GitHub release is built for stable and the newest
+#    pre-release for beta. If stable is newer, one build goes to both channels.
+#  * snap-stable-<tag> and snap-beta-<tag> record prepared builds separately
+#    from the old beta-only snap-<tag> branches. Force a rebuild after a failed
+#    build or upload.
 #
 # Required secrets:
 #  SYNC_TOKEN                   PAT with contents + workflows write access to
@@ -27,8 +29,12 @@ on:
         description: Build and release to edge even if nothing changed
         type: boolean
         default: false
+      force-stable:
+        description: Rebuild the latest public release for stable
+        type: boolean
+        default: false
       force-beta:
-        description: Build and release the latest tag to beta even if done before
+        description: Rebuild the latest pre-release or newer stable release for beta
         type: boolean
         default: false
 
@@ -40,7 +46,7 @@ permissions:
   contents: read
 
 env:
-  UPSTREAM: https://github.com/OrcaSlicer/OrcaSlicer.git
+  UPSTREAM_REPO: OrcaSlicer/OrcaSlicer
   UPSTREAM_BRANCH: main
   SNAP_BRANCH: snap
 
@@ -60,7 +66,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git remote add upstream "$UPSTREAM"
+          git remote add upstream "https://github.com/$UPSTREAM_REPO.git"
           # --force: upstream moves some tags (e.g. nightly-builds)
           git fetch --force --tags upstream "$UPSTREAM_BRANCH"
           # Fast-forward only: fails loudly if the fork's main has diverged
@@ -79,54 +85,110 @@ jobs:
             echo "changed=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Prepare beta branch for the latest release tag
-        id: beta
-        env:
-          FORCE: ${{ inputs.force-beta }}
-        run: |
-          # Release tags live on release/* branches as well as on main, so take
-          # the highest version rather than the nearest tag; with the '-'
-          # suffix rule v2.4.0-beta sorts before v2.4.0.
-          tag=$(git -c versionsort.suffix=- tag -l 'v[0-9]*' --sort=-v:refname | head -n1)
-          [ -n "$tag" ] || exit 0
-          version=$(git show "$tag:version.inc" | sed -n 's/^set(SoftFever_VERSION "\(.*\)")/\1/p')
-          branch="snap-$tag"
-          echo "Latest tag $tag (version $version)"
-          if [ "$FORCE" != true ] && git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
-            echo "$branch already exists, beta already built for $tag"
-            exit 0
-          fi
-
-          # Packaging commits replayed on top of the tag
-          git switch -c "$branch" HEAD
-          git rebase --onto "$tag" "upstream/$UPSTREAM_BRANCH"
-          git push --force origin "HEAD:refs/heads/$branch"
-          echo "ref=$branch" >> "$GITHUB_OUTPUT"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-
-      - name: Build target list
+      - name: Prepare Snap build targets
         id: targets
+        shell: bash
         env:
-          EDGE: ${{ steps.rebase.outputs.changed == 'true' || inputs.force-edge }}
-          BETA_REF: ${{ steps.beta.outputs.ref }}
-          BETA_VERSION: ${{ steps.beta.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          EDGE: ${{ github.event_name == 'schedule' || steps.rebase.outputs.changed == 'true' || inputs.force-edge }}
+          FORCE_STABLE: ${{ inputs.force-stable }}
+          FORCE_BETA: ${{ inputs.force-beta }}
         run: |
           targets='[]'
+          failed=false
+          # Keep already prepared targets even if release discovery or a rebase fails.
+          trap 'echo "targets=$targets" | tee -a "$GITHUB_OUTPUT"' EXIT
+          add_target() {
+            targets=$(jq -c --arg c "$1" --arg r "$2" --arg v "$3" \
+              '. + [{channel: $c, ref: $r, version: $v}]' <<< "$targets")
+          }
+          version_at() {
+            local version
+            if ! version=$(git show "$1:version.inc" | sed -n 's/^set(SoftFever_VERSION "\(.*\)")/\1/p'); then
+              echo "::error::Cannot read version.inc at $1" >&2
+              return 1
+            fi
+            if [ -z "$version" ] && [[ "$1" == refs/tags/v* ]]; then
+              version=${1#refs/tags/v}
+              echo "::warning::Missing SoftFever_VERSION at $1, using $version from the tag" >&2
+            fi
+            if ! [[ "$version" =~ ^[A-Za-z0-9][A-Za-z0-9.+~-]*$ ]]; then
+              echo "::error::Invalid snap version at $1: $version" >&2
+              return 1
+            fi
+            echo "$version"
+          }
+
           if [ "$EDGE" = true ]; then
-            base=$(git show "upstream/$UPSTREAM_BRANCH:version.inc" | sed -n 's/^set(SoftFever_VERSION "\(.*\)")/\1/p')
-            version="$base+git$(git rev-parse --short=8 "upstream/$UPSTREAM_BRANCH")"
-            targets=$(jq -c --arg r "$SNAP_BRANCH" --arg v "$version" \
-              '. + [{channel: "edge", ref: $r, version: $v}]' <<< "$targets")
+            if base=$(version_at "upstream/$UPSTREAM_BRANCH"); then
+              sha=$(git rev-parse --short=8 "upstream/$UPSTREAM_BRANCH")
+              add_target edge "$SNAP_BRANCH" "$base+git$sha"
+            else
+              failed=true
+            fi
           fi
-          if [ -n "$BETA_REF" ]; then
-            targets=$(jq -c --arg r "$BETA_REF" --arg v "$BETA_VERSION" \
-              '. + [{channel: "beta", ref: $r, version: $v}]' <<< "$targets")
+
+          # Only versioned GitHub releases count, not drafts, bare tags or nightly-builds.
+          # In the sort key, '~' puts v2.5.0-rc before v2.5.0 in version order.
+          releases=$(gh api --paginate "repos/$UPSTREAM_REPO/releases?per_page=100" |
+            jq -r '.[] | select(.draft == false and (.tag_name | test("^v[0-9][A-Za-z0-9.-]*$"))) |
+              [(.tag_name | sub("-"; "~")), .tag_name, .prerelease] | @tsv' |
+            sort -k1,1Vr)
+          stable=
+          beta=
+          # Stop at the highest stable version: older pre-releases must not replace it.
+          while read -r _ tag prerelease; do
+            if [ "$prerelease" = false ]; then
+              stable=$tag
+              break
+            elif [ "$prerelease" = true ] && [ -z "$beta" ]; then
+              beta=$tag
+            fi
+          done <<< "$releases"
+
+          snap_tip=$(git rev-parse HEAD)
+          prepare() {
+            local tag=$1 channels=$2 force=$3 branch version
+            branch="snap-${channels%%,*}-$tag"
+            if [ "$force" != true ] && git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+              echo "$branch already exists, skipping $tag"
+              return
+            fi
+            if ! version=$(version_at "refs/tags/$tag"); then
+              failed=true
+              return
+            fi
+
+            # Start each rebase at the same packaging tip, even for tags off main.
+            if ! git rebase --onto "refs/tags/$tag" "upstream/$UPSTREAM_BRANCH" "$snap_tip"; then
+              git rebase --abort
+              echo "::error::Cannot replay the packaging commits onto $tag"
+              failed=true
+              return
+            fi
+            if ! git push --force-with-lease origin "HEAD:refs/heads/$branch"; then
+              failed=true
+              return
+            fi
+            add_target "$channels" "$branch" "$version"
+          }
+
+          if [ -n "$stable" ]; then
+            channels=stable
+            if [ -z "$beta" ]; then
+              channels=stable,beta
+              if [ "$FORCE_BETA" = true ]; then FORCE_STABLE=true; fi
+            fi
+            prepare "$stable" "$channels" "$FORCE_STABLE"
           fi
-          echo "targets=$targets" | tee -a "$GITHUB_OUTPUT"
+          if [ -n "$beta" ]; then
+            prepare "$beta" beta "$FORCE_BETA"
+          fi
+          if [ "$failed" = true ]; then exit 1; fi
 
   build:
     needs: sync
-    if: needs.sync.outputs.targets != '[]'
+    if: ${{ !cancelled() && needs.sync.outputs.targets != '' && needs.sync.outputs.targets != '[]' }}
     strategy:
       fail-fast: false
       matrix:
